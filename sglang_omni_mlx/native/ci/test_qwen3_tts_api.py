@@ -3,7 +3,9 @@
 returns is checked by transcribing it with qwen3_asr_server.
 
     NATIVE_RUNTIME_BIN=<dir with the servers> CI_DATA_ROOT=<provisioned root> \
-        python -m pytest sglang_omni_mlx/native/ci/test_qwen3_tts_tts_api.py
+        python -m pytest sglang_omni_mlx/native/ci/test_qwen3_tts_api.py
+
+Use -k 1.7B to run only the larger checkpoint's synthesis tests.
 """
 
 from __future__ import annotations
@@ -16,11 +18,10 @@ import socket
 import time
 import wave
 from collections.abc import Iterator
-from pathlib import Path
 
 import numpy as np
 import pytest
-from test_server_api import DATA_ROOT, RUNTIME_BIN, Server
+from test_server_api import DATA_ROOT, RUNTIME_BIN, Server, model_directory
 
 pytestmark = pytest.mark.skipif(
     not RUNTIME_BIN or not DATA_ROOT, reason="set NATIVE_RUNTIME_BIN and CI_DATA_ROOT"
@@ -31,7 +32,9 @@ SAMPLE_RATE = 24000
 ASR_SAMPLE_RATE = 16000
 # One audio frame is 80 ms of 16-bit samples.
 FRAME_BYTES = 1920 * 2
+STEADY_STREAM_CHUNK_FRAMES = 25
 SENTENCE = "Please remember to bring your passport and boarding pass to the airport."
+CHINESE_SENTENCE = "今天天气真好。"
 LONG_SENTENCE = " ".join([SENTENCE] * 8)
 # Minutes of speech: no Mac generates it within REQUEST_TIMEOUT_SECONDS.
 PASSAGE = " ".join([SENTENCE] * 50)
@@ -46,16 +49,20 @@ MAX_REQUEST_BODY_BYTES = 1024 * 1024
 CANCEL_SECONDS = 8.0
 
 
-def qwen3_tts_directory() -> Path:
-    return Path(DATA_ROOT) / "models" / QWEN3_TTS_REPO.replace("/", "_")
+custom_voice_sizes = pytest.mark.parametrize(
+    "qwen3_tts_server",
+    [QWEN3_TTS_REPO, "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"],
+    ids=["0.6B", "1.7B"],
+    indirect=True,
+)
 
 
-@pytest.fixture(scope="module")
-def qwen3_tts_server() -> Iterator[Server]:
+@pytest.fixture(scope="module", params=[QWEN3_TTS_REPO], ids=["0.6B"])
+def qwen3_tts_server(request: pytest.FixtureRequest) -> Iterator[Server]:
     running = Server(
         "qwen3_tts_server",
         "qwen3_tts",
-        qwen3_tts_directory(),
+        model_directory(request.param),
         (
             "--max-queued-requests",
             str(MAX_QUEUED_REQUESTS),
@@ -181,6 +188,7 @@ def word_errors(reference: list[str], hypothesis: list[str]) -> int:
     return distances[-1]
 
 
+@custom_voice_sizes
 def test_qwen3_tts_wav_speaks_its_input(
     qwen3_tts_server: Server, asr_server: Server
 ) -> None:
@@ -207,13 +215,13 @@ def test_qwen3_tts_wav_speaks_its_input(
         assert (reader.getnchannels(), reader.getsampwidth()) == (1, 2)
         assert reader.getframerate() == SAMPLE_RATE
         pcm = reader.readframes(reader.getnframes())
-    # A whole request keeps one frame of audio per frame whose first code is
-    # not 0, as CUDA's decode does.
-    assert 0 < len(pcm) <= frame_count * FRAME_BYTES
+    assert frame_count > 0
+    assert len(pcm) == frame_count * FRAME_BYTES
     heard = transcript_words(asr_server, pcm)
     assert word_errors(words(SENTENCE), heard) <= MAX_WORD_ERRORS, heard
 
 
+@custom_voice_sizes
 def test_qwen3_tts_streams_pcm_while_it_speaks(
     qwen3_tts_server: Server, asr_server: Server
 ) -> None:
@@ -384,8 +392,8 @@ def test_qwen3_tts_takes_null_for_its_optional_fields(
 
 @pytest.mark.parametrize(
     ("initial_codec_chunk_frames", "first_chunk_frames"),
-    # 0 starts at the steady 25-frame chunk, as on CUDA.
-    [(2, 2), (0, 25)],
+    # 0 starts at the steady chunk size, as on CUDA.
+    [(2, 2), (0, STEADY_STREAM_CHUNK_FRAMES)],
 )
 def test_qwen3_tts_first_streamed_chunk_follows_initial_codec_chunk_frames(
     qwen3_tts_server: Server, initial_codec_chunk_frames: int, first_chunk_frames: int
@@ -442,6 +450,27 @@ def test_qwen3_tts_seed_repeats_its_audio(qwen3_tts_server: Server) -> None:
     assert other[2] != first[2]
 
 
+@custom_voice_sizes
+def test_qwen3_tts_streamed_pcm_matches_whole_pcm(qwen3_tts_server: Server) -> None:
+    """A generated frame with first codec ID 0 used to shorten whole audio."""
+    body = {
+        "input": CHINESE_SENTENCE,
+        "voice": "vivian",
+        "language": "Chinese",
+        "seed": 1,
+        "response_format": "pcm",
+        # Limit both paths to the same single decoder window.
+        "max_new_tokens": STEADY_STREAM_CHUNK_FRAMES,
+        "initial_codec_chunk_frames": 0,
+    }
+    whole_status, headers, whole_pcm = speak(qwen3_tts_server, body)
+    stream_status, _, streamed_pcm = speak(qwen3_tts_server, {**body, "stream": True})
+    assert whole_status == stream_status == 200
+    assert len(whole_pcm) == len(streamed_pcm) > 0
+    assert whole_pcm == streamed_pcm
+    assert len(whole_pcm) == int(headers["X-Completion-Tokens"]) * FRAME_BYTES
+
+
 def test_qwen3_tts_speed_resamples_its_audio(qwen3_tts_server: Server) -> None:
     body = {
         "input": SENTENCE,
@@ -483,7 +512,7 @@ def test_qwen3_tts_follows_instructions_and_dialects(
         status, _, audio = speak(
             qwen3_tts_server,
             {
-                "input": "今天天气真好。",
+                "input": CHINESE_SENTENCE,
                 "response_format": "pcm",
                 "max_new_tokens": 12,
                 "seed": 11,
@@ -515,7 +544,7 @@ def test_qwen3_tts_rejects_another_model_than_its_chosen_name() -> None:
     named_server = Server(
         "qwen3_tts_server",
         "qwen3_tts",
-        qwen3_tts_directory(),
+        model_directory(QWEN3_TTS_REPO),
         ("--model-name", CHOSEN_MODEL_NAME),
     )
     try:
